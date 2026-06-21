@@ -95,11 +95,17 @@ interface TranscriptEntry {
 }
 
 interface EvaluationResult {
+  lesson_id?: number;
+  chapter_id?: number;
   overall_score: number;
+  passed?: boolean;
+  required_score?: number;
   summary: string;
   strengths: string[];
   improvement_areas: string[];
   alternative_phrases: string[];
+  chapter_mastered?: boolean;
+  next_chapter_unlocked?: boolean;
 }
 
 interface Props {
@@ -107,6 +113,8 @@ interface Props {
   onClose: () => void;
   chapterId: number;
   chapterTitle: string;
+  lessonId?: number | null;
+  onEvaluated?: (result: EvaluationResult) => void;
 }
 
 type Status =
@@ -125,6 +133,8 @@ export default function LiveConversationModal({
   onClose,
   chapterId,
   chapterTitle,
+  lessonId,
+  onEvaluated,
 }: Props) {
   // WebSocket / Audio refs
   const wsRef = useRef<WebSocket | null>(null);
@@ -626,7 +636,10 @@ ${styleGuide}
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) throw new Error("Unauthorized");
 
-      const res = await fetch(`${API_URL}/api/chapters/${chapterId}/evaluate-conversation`, {
+      const endpoint = lessonId
+        ? `${API_URL}/api/lessons/${lessonId}/complete-conversation`
+        : `${API_URL}/api/chapters/${chapterId}/evaluate-conversation`;
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${session.access_token}`,
@@ -639,6 +652,7 @@ ${styleGuide}
       
       const evalData = await res.json();
       setEvaluation(evalData);
+      onEvaluated?.(evalData);
       setStatus("evaluated");
     } catch (err) {
       console.error(err);
@@ -646,7 +660,7 @@ ${styleGuide}
     } finally {
       isEndingRef.current = false;
     }
-  }, [cleanup, chapterId]);
+  }, [cleanup, chapterId, lessonId, onEvaluated]);
 
   useEffect(() => {
     endSessionAndEvaluateRef.current = endSessionAndEvaluate;
@@ -755,6 +769,24 @@ ${styleGuide}
                     <span className="text-3xl font-black text-white">{evaluation.overall_score}</span>
                   </div>
                   <h3 className="text-2xl font-bold text-white">会話フィードバック</h3>
+                  {typeof evaluation.passed === "boolean" && (
+                    <div
+                      className={`mx-auto inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-bold ${
+                        evaluation.passed
+                          ? "bg-emerald-500/15 text-emerald-300 border border-emerald-400/30"
+                          : "bg-rose-500/15 text-rose-300 border border-rose-400/30"
+                      }`}
+                    >
+                      {evaluation.passed ? (
+                        <CheckCircle className="h-4 w-4" />
+                      ) : (
+                        <Star className="h-4 w-4" />
+                      )}
+                      {evaluation.passed
+                        ? "章末会話クリア"
+                        : `合格まであと${Math.max(0, (evaluation.required_score ?? 80) - evaluation.overall_score).toFixed(0)}点`}
+                    </div>
+                  )}
                   <p className="text-indigo-200 text-sm max-w-md mx-auto leading-relaxed">{evaluation.summary}</p>
                 </div>
 
@@ -890,7 +922,7 @@ ${styleGuide}
             <div className="px-6 pb-8 pt-4 border-t border-white/5 bg-black/20 flex justify-center">
                <button onClick={handleClose}
                   className="px-10 py-4 rounded-full font-bold text-white bg-white/10 hover:bg-white/20 transition-all">
-                  閉じる
+                  {lessonId ? "ロードマップへ戻る" : "閉じる"}
                 </button>
             </div>
           )}

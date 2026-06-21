@@ -52,6 +52,9 @@ class UserChapterProgress(Base):
     correct_attempts = Column(Integer, default=0)
     status = Column(String, default="locked")           # locked / available / in_progress / mastered
     last_attempted_at = Column(DateTime, nullable=True)
+    conversation_score = Column(Float, nullable=True)
+    conversation_attempts = Column(Integer, default=0)
+    conversation_passed_at = Column(DateTime, nullable=True)
 
     user = relationship("User", back_populates="chapter_progress")
     chapter = relationship("Chapter")
@@ -114,9 +117,12 @@ class Attempt(Base):
     user_answer = Column(Text)
     is_correct = Column(Boolean, default=False)
     ai_feedback = Column(Text)
+    evaluation_level = Column(String, nullable=True)
     alternative_expressions = Column(Text, nullable=True)  # JSON array of alternative expressions
     naturalness_tips = Column(Text, nullable=True)         # JSON array of naturalness tips
     score = Column(Float)           # Score out of 100 on this attempt
+    timed_out = Column(Boolean, default=False)
+    response_time_ms = Column(Integer, nullable=True)
     grammar_point = Column(String, nullable=True)  # Denormalized for analytics
     chapter_id = Column(Integer, ForeignKey("chapters.id"), nullable=True)  # Denormalized
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
@@ -134,9 +140,17 @@ class Lesson(Base):
     user_id = Column(String, ForeignKey("users.id"), nullable=False)
     chapter_id = Column(Integer, ForeignKey("chapters.id"), nullable=False)
     scenario_id = Column(Integer, ForeignKey("scenarios.id"), nullable=True)
-    status = Column(String, default="active")   # active / completed
+    status = Column(String, default="active")   # active / evaluating / completed
+    lesson_type = Column(String, default="drill")  # drill / conversation
     is_review = Column(Boolean, default=False)  # True if this is a review session
     total_questions = Column(Integer, default=0)
+    conversation_score = Column(Float, nullable=True)
+    conversation_summary = Column(Text, nullable=True)
+    conversation_strengths = Column(Text, nullable=True)
+    conversation_improvement_areas = Column(Text, nullable=True)
+    conversation_alternative_phrases = Column(Text, nullable=True)
+    conversation_transcript = Column(Text, nullable=True)
+    conversation_passed = Column(Boolean, default=False)
     started_at = Column(DateTime, default=datetime.datetime.utcnow)
     completed_at = Column(DateTime, nullable=True)
 

@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { motion, AnimatePresence } from "framer-motion";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Send,
@@ -67,10 +68,19 @@ interface LessonData {
   lesson_id: number;
   chapter_id: number;
   scenario_id?: number | null;
+  lesson_type?: string;
   is_review?: boolean;
   lesson_intro?: LessonIntro | null;
   questions: LessonQuestion[];
   total_questions: number;
+  time_limit_seconds: number;
+}
+
+interface LessonAnswer {
+  question_id: number;
+  user_answer: string;
+  timed_out?: boolean;
+  response_time_ms?: number | null;
 }
 
 interface AnswerResult {
@@ -86,11 +96,14 @@ interface AnswerResult {
   grammar_point: string;
   alternative_expressions: string[];
   naturalness_tips: string[];
+  timed_out?: boolean;
+  response_time_ms?: number | null;
 }
 
 interface LessonResult {
   lesson_id: number;
   chapter_id: number;
+  scenario_id?: number | null;
   total_questions: number;
   correct_count: number;
   accuracy_rate: number;
@@ -100,7 +113,63 @@ interface LessonResult {
   results: AnswerResult[];
 }
 
+interface LessonStateResponse {
+  lesson_id: number;
+  status: "active" | "evaluating" | "completed";
+  lesson: LessonData | null;
+  result: LessonResult | null;
+}
+
+interface PracticeRecoveryState {
+  lessonId: number;
+  chapterId: string;
+  scenarioId: number | null;
+  isReview: boolean;
+  phase: "intro" | "practicing" | "evaluating" | "error";
+  currentIndex: number;
+  answers: LessonAnswer[];
+  currentAnswer: string;
+  updatedAt: number;
+}
+
 type VoiceInputState = ReturnType<typeof useBrowserSpeechRecognition>;
+
+const RECOVERY_TTL_MS = 24 * 60 * 60 * 1000;
+
+function recoveryStorageKey(userId: string) {
+  return `ai-speaking-practice-recovery:${userId}`;
+}
+
+function readRecoveryState(userId: string): PracticeRecoveryState | null {
+  try {
+    const raw = window.localStorage.getItem(recoveryStorageKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PracticeRecoveryState;
+    if (!parsed.lessonId || Date.now() - parsed.updatedAt > RECOVERY_TTL_MS) {
+      window.localStorage.removeItem(recoveryStorageKey(userId));
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeRecoveryState(userId: string, state: PracticeRecoveryState) {
+  try {
+    window.localStorage.setItem(recoveryStorageKey(userId), JSON.stringify(state));
+  } catch {
+    // localStorage may be unavailable in private browsing modes.
+  }
+}
+
+function clearRecoveryState(userId: string) {
+  try {
+    window.localStorage.removeItem(recoveryStorageKey(userId));
+  } catch {
+    // localStorage may be unavailable in private browsing modes.
+  }
+}
 
 // ─── Sub-components ──────────────────────────────────────────────────────────
 
@@ -294,26 +363,80 @@ function PracticePhase({
   currentIndex: number;
   answer: string;
   onAnswerChange: (answer: string) => void;
-  onAnswerSubmitted: (questionId: number, answer: string) => void;
+  onAnswerSubmitted: (answer: LessonAnswer) => void;
   voiceInput: VoiceInputState;
 }) {
   const question = lesson.questions[currentIndex];
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const timeLimitSeconds = lesson.time_limit_seconds || 20;
+  const [remainingMs, setRemainingMs] = useState(timeLimitSeconds * 1000);
+  const startedAtRef = useRef(0);
+  const submittedRef = useRef(false);
+  const latestAnswerRef = useRef(answer);
+  const onAnswerSubmittedRef = useRef(onAnswerSubmitted);
+  const stopVoiceInputForTimeout = voiceInput.stop;
+  const flushVoiceInputTranscript = voiceInput.flushFinalTranscript;
 
   useEffect(() => {
     const timeoutId = window.setTimeout(() => inputRef.current?.focus(), 100);
     return () => window.clearTimeout(timeoutId);
   }, []);
 
-  const handleSubmit = () => {
-    if (!answer.trim()) return;
-    onAnswerSubmitted(question.id, answer.trim());
-  };
+  useEffect(() => {
+    latestAnswerRef.current = answer;
+  }, [answer]);
+
+  useEffect(() => {
+    onAnswerSubmittedRef.current = onAnswerSubmitted;
+  }, [onAnswerSubmitted]);
+
+  const submitCurrentAnswer = useCallback(
+    (timedOut: boolean) => {
+      if (submittedRef.current) return;
+
+      const flushedTranscript = flushVoiceInputTranscript();
+      const currentAnswer = latestAnswerRef.current.trim();
+      const userAnswer = flushedTranscript
+        ? `${currentAnswer} ${flushedTranscript}`.trim()
+        : currentAnswer;
+      if (!timedOut && !userAnswer) return;
+
+      submittedRef.current = true;
+      if (timedOut) {
+        stopVoiceInputForTimeout();
+      }
+
+      onAnswerSubmittedRef.current({
+        question_id: question.id,
+        user_answer: userAnswer,
+        timed_out: timedOut,
+        response_time_ms: Date.now() - startedAtRef.current,
+      });
+    },
+    [flushVoiceInputTranscript, question.id, stopVoiceInputForTimeout]
+  );
+
+  useEffect(() => {
+    submittedRef.current = false;
+    startedAtRef.current = Date.now();
+
+    const intervalId = window.setInterval(() => {
+      const elapsed = Date.now() - startedAtRef.current;
+      const nextRemaining = Math.max(0, timeLimitSeconds * 1000 - elapsed);
+      setRemainingMs(nextRemaining);
+      if (nextRemaining <= 0) {
+        window.clearInterval(intervalId);
+        submitCurrentAnswer(true);
+      }
+    }, 250);
+
+    return () => window.clearInterval(intervalId);
+  }, [currentIndex, submitCurrentAnswer, timeLimitSeconds]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (answer.trim()) handleSubmit();
+      submitCurrentAnswer(false);
     }
   };
 
@@ -326,6 +449,8 @@ function PracticePhase({
   };
 
   const progress = ((currentIndex) / lesson.total_questions) * 100;
+  const timerProgress = (remainingMs / (timeLimitSeconds * 1000)) * 100;
+  const remainingSeconds = Math.ceil(remainingMs / 1000);
   const voiceButtonLabel = voiceInput.listening ? "聞き取り停止" : "音声で回答";
 
   return (
@@ -351,6 +476,22 @@ function PracticePhase({
             transition={{ duration: 0.5 }}
             className="h-full bg-gradient-to-r from-indigo-400 to-purple-500 rounded-full"
           />
+        </div>
+        <div className="mt-4">
+          <div className="mb-2 flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+            <span>制限時間</span>
+            <span className={remainingSeconds <= 5 ? "text-rose-500" : "text-indigo-500"}>
+              {remainingSeconds}秒
+            </span>
+          </div>
+          <div className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
+            <div
+              className={`h-full rounded-full transition-[width,background-color] duration-200 ${
+                remainingSeconds <= 5 ? "bg-rose-500" : "bg-emerald-500"
+              }`}
+              style={{ width: `${timerProgress}%` }}
+            />
+          </div>
         </div>
       </div>
 
@@ -421,8 +562,7 @@ function PracticePhase({
             <kbd className="px-2 py-1 bg-slate-100 dark:bg-slate-700 rounded-md">Enter</kbd> で送信
           </span>
           <button
-            onClick={handleSubmit}
-            disabled={!answer.trim()}
+            onClick={() => submitCurrentAnswer(false)}
             className="flex justify-center items-center px-6 py-3 bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-full font-bold shadow-md hover:shadow-lg disabled:opacity-50 disabled:cursor-not-allowed transition-all sm:hover:scale-105 active:scale-95"
           >
             <Send className="w-5 h-5 mr-2" />
@@ -455,6 +595,9 @@ function EvaluatingScreen({ total }: { total: number }) {
       <p className="text-slate-500 dark:text-slate-400 text-sm">
         別解や自然な表現のアドバイスも分析しています
       </p>
+      <p className="mt-3 text-xs text-slate-400 dark:text-slate-500">
+        この画面を閉じても、採点が終わったら結果は保存されます。戻ってくると自動で表示します。
+      </p>
       <div className="mt-6 flex gap-1.5">
         {[0, 1, 2, 3, 4].map((i) => (
           <motion.div
@@ -464,6 +607,57 @@ function EvaluatingScreen({ total }: { total: number }) {
             className="w-2 h-2 rounded-full bg-purple-400"
           />
         ))}
+      </div>
+    </motion.div>
+  );
+}
+
+function EvaluationErrorScreen({
+  message,
+  chapterId,
+  onRetry,
+}: {
+  message: string;
+  chapterId: string;
+  onRetry: () => void;
+}) {
+  return (
+    <motion.div
+      key="evaluation-error"
+      initial={{ opacity: 0, scale: 0.95 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.95 }}
+      className="glass-panel rounded-3xl p-6 sm:p-8 text-center"
+    >
+      <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-300">
+        <AlertTriangle className="h-7 w-7" />
+      </div>
+      <h2 className="text-xl font-extrabold text-slate-800 dark:text-white">
+        採点結果を表示できませんでした
+      </h2>
+      <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-slate-500 dark:text-slate-400">
+        {message}
+      </p>
+      <div className="mt-7 flex flex-col gap-3 sm:flex-row">
+        <button
+          onClick={onRetry}
+          className="flex flex-1 items-center justify-center gap-2 rounded-full bg-indigo-600 px-5 py-3 text-sm font-bold text-white shadow-md transition hover:bg-indigo-500"
+        >
+          <RotateCcw size={18} />
+          もう一度採点する
+        </button>
+        <Link href="/history" className="flex-1">
+          <button className="flex w-full items-center justify-center gap-2 rounded-full font-bold text-slate-700 dark:text-slate-200 glass-panel px-5 py-3 text-sm transition hover:shadow-md">
+            <BookOpen size={18} className="text-indigo-500" />
+            履歴を見る
+          </button>
+        </Link>
+        <Link href={`/chapters/${chapterId}`} className="flex-1">
+          <button className="flex w-full items-center justify-center gap-2 rounded-full font-bold text-slate-700 dark:text-slate-200 glass-panel px-5 py-3 text-sm transition hover:shadow-md">
+            <ArrowLeft size={18} />
+            章に戻る
+          </button>
+        </Link>
       </div>
     </motion.div>
   );
@@ -514,6 +708,9 @@ function ResultCard({
           </p>
           <div className="flex items-center gap-3 text-xs text-slate-500">
             <span>{result.grammar_point}</span>
+            {result.timed_out && (
+              <span className="font-bold text-rose-600 dark:text-rose-300">時間切れ</span>
+            )}
             <span
               className={`font-bold px-2 py-0.5 rounded ${
                 result.evaluation_level === "Perfect"
@@ -535,7 +732,9 @@ function ResultCard({
       <div className="space-y-2 mb-4">
         <div className="rounded-lg bg-white/60 dark:bg-black/20 px-4 py-2 text-sm">
           <p className="text-xs text-slate-400 mb-0.5">あなたの回答</p>
-          <p className="font-medium text-slate-700 dark:text-slate-200">{result.user_answer}</p>
+          <p className="font-medium text-slate-700 dark:text-slate-200">
+            {result.user_answer || "（未回答）"}
+          </p>
         </div>
         {!result.is_correct && (
           <div className="rounded-lg bg-white/60 dark:bg-black/20 px-4 py-2 text-sm">
@@ -577,10 +776,12 @@ function ResultsPhase({
   lessonResult,
   chapterId,
   startReviewLesson,
+  restored,
 }: {
   lessonResult: LessonResult;
   chapterId: string;
   startReviewLesson: (mode: "weak" | "all") => void;
+  restored: boolean;
 }) {
   const accuracy = lessonResult.accuracy_rate;
   const isGreat = accuracy >= 80;
@@ -680,6 +881,12 @@ function ResultsPhase({
         </div>
       </div>
 
+      {restored && (
+        <div className="rounded-2xl border border-indigo-100 bg-indigo-50/80 px-4 py-3 text-sm font-medium text-indigo-700 dark:border-indigo-900/50 dark:bg-indigo-950/30 dark:text-indigo-200">
+          前回の採点結果を復元しました。結果は履歴にも保存済みです。
+        </div>
+      )}
+
       {/* Detailed results */}
       <div>
         <h3 className="font-bold text-slate-700 dark:text-slate-200 mb-3 flex items-center gap-2">
@@ -733,7 +940,7 @@ function ResultsPhase({
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 
-type Phase = "loading" | "intro" | "practicing" | "evaluating" | "results";
+type Phase = "loading" | "intro" | "practicing" | "evaluating" | "results" | "error";
 
 function PracticeContent() {
   const searchParams = useSearchParams();
@@ -743,9 +950,14 @@ function PracticeContent() {
   const [lesson, setLesson] = useState<LessonData | null>(null);
   const [phase, setPhase] = useState<Phase>("loading");
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [answers, setAnswers] = useState<{ question_id: number; user_answer: string }[]>([]);
+  const [answers, setAnswers] = useState<LessonAnswer[]>([]);
   const [currentAnswer, setCurrentAnswer] = useState("");
   const [lessonResult, setLessonResult] = useState<LessonResult | null>(null);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [resultRestored, setResultRestored] = useState(false);
+  const [evaluationError, setEvaluationError] = useState("");
+  const lessonLoadStartedRef = useRef(false);
+  const skipNextAnswerResetRef = useRef(false);
 
   const appendVoiceTranscript = useCallback((text: string) => {
     const cleanedText = text.trim();
@@ -770,19 +982,64 @@ function PracticeContent() {
       window.location.href = "/login";
       return null;
     }
+    setCurrentUserId(session.user.id);
     return session;
   }, []);
 
+  const setLessonIdInUrl = useCallback((lessonId: number) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("lesson_id", lessonId.toString());
+    window.history.replaceState({}, "", url.toString());
+  }, []);
+
+  const fetchLessonState = useCallback(async (lessonId: number, token: string) => {
+    const res = await fetch(`${API_URL}/api/lessons/${lessonId}/state`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error("Failed to load lesson state");
+    return (await res.json()) as LessonStateResponse;
+  }, []);
+
   useEffect(() => {
+    if (skipNextAnswerResetRef.current) {
+      skipNextAnswerResetRef.current = false;
+      resetVoiceInterim();
+      return;
+    }
     setCurrentAnswer("");
     resetVoiceInterim();
-  }, [currentIndex, lesson?.lesson_id, resetVoiceInterim]);
+  }, [currentIndex, resetVoiceInterim]);
 
   useEffect(() => {
     if (phase !== "practicing") {
       stopVoiceInput();
     }
   }, [phase, stopVoiceInput]);
+
+  useEffect(() => {
+    if (!currentUserId || !chapterId || !lesson) return;
+
+    if (phase === "results") {
+      clearRecoveryState(currentUserId);
+      return;
+    }
+
+    if (phase !== "intro" && phase !== "practicing" && phase !== "evaluating" && phase !== "error") {
+      return;
+    }
+
+    writeRecoveryState(currentUserId, {
+      lessonId: lesson.lesson_id,
+      chapterId,
+      scenarioId: lesson.scenario_id ?? null,
+      isReview: Boolean(lesson.is_review),
+      phase,
+      currentIndex,
+      answers,
+      currentAnswer,
+      updatedAt: Date.now(),
+    });
+  }, [answers, chapterId, currentAnswer, currentIndex, currentUserId, lesson, phase]);
 
   // Load chapter info
   useEffect(() => {
@@ -803,22 +1060,109 @@ function PracticeContent() {
     fetchChapter();
   }, [chapterId, getSession]);
 
-  // Start lesson
+  // Start or restore lesson
   useEffect(() => {
     if (!chapterId) return;
-    
-    // Only auto-start on load if we don't have a lesson yet
     if (lesson !== null) return;
+    if (lessonLoadStartedRef.current) return;
     
     const startLesson = async () => {
+      lessonLoadStartedRef.current = true;
       const session = await getSession();
-      if (!session) return;
+      if (!session) {
+        lessonLoadStartedRef.current = false;
+        return;
+      }
       
       const scenarioId = searchParams.get("scenario");
       const reviewLessonId = searchParams.get("review_from");
       const reviewMode = searchParams.get("review_mode");
+      const lessonIdFromUrl = searchParams.get("lesson_id");
 
       try {
+        const storedRecovery = readRecoveryState(session.user.id);
+        const storedMatchesRoute =
+          storedRecovery?.chapterId === chapterId &&
+          (!scenarioId || Number(scenarioId) === storedRecovery.scenarioId) &&
+          !reviewLessonId;
+        const restoreLessonId = lessonIdFromUrl
+          ? Number(lessonIdFromUrl)
+          : storedMatchesRoute && storedRecovery
+          ? storedRecovery.lessonId
+          : null;
+
+        if (restoreLessonId && Number.isFinite(restoreLessonId)) {
+          try {
+            const state = await fetchLessonState(restoreLessonId, session.access_token);
+            if (state.lesson) {
+              setLesson(state.lesson);
+              setLessonIdInUrl(state.lesson_id);
+            }
+
+            if (state.status === "completed" && state.result) {
+              clearRecoveryState(session.user.id);
+              setLessonResult(state.result);
+              setResultRestored(true);
+              setPhase("results");
+              return;
+            }
+
+            if (state.status === "evaluating") {
+              if (storedRecovery?.lessonId === state.lesson_id) {
+                if (storedRecovery.currentIndex > 0) {
+                  skipNextAnswerResetRef.current = true;
+                }
+                setAnswers(storedRecovery.answers);
+                setCurrentIndex(storedRecovery.currentIndex);
+                setCurrentAnswer(storedRecovery.currentAnswer);
+              }
+              setEvaluationError("");
+              setPhase("evaluating");
+              return;
+            }
+
+            if (state.lesson) {
+              const recoveryForLesson =
+                storedRecovery?.lessonId === state.lesson_id ? storedRecovery : null;
+              if (recoveryForLesson) {
+                const restoredIndex = Math.max(
+                  0,
+                  Math.min(recoveryForLesson.currentIndex, state.lesson.total_questions - 1),
+                );
+                if (restoredIndex > 0) {
+                  skipNextAnswerResetRef.current = true;
+                }
+                setAnswers(recoveryForLesson.answers);
+                setCurrentIndex(restoredIndex);
+                setCurrentAnswer(recoveryForLesson.currentAnswer);
+                setEvaluationError(
+                  recoveryForLesson.phase === "error"
+                    ? "採点を完了できませんでした。通信状況を確認して、もう一度お試しください。"
+                    : "",
+                );
+                setPhase(recoveryForLesson.phase === "evaluating" ? "error" : recoveryForLesson.phase);
+              } else {
+                setAnswers([]);
+                setCurrentIndex(0);
+                setCurrentAnswer("");
+                setEvaluationError("");
+                setPhase(state.lesson.lesson_intro ? "intro" : "practicing");
+              }
+              return;
+            }
+          } catch (restoreErr) {
+            console.error(restoreErr);
+            if (storedRecovery?.lessonId === restoreLessonId) {
+              clearRecoveryState(session.user.id);
+            }
+            if (lessonIdFromUrl) {
+              const url = new URL(window.location.href);
+              url.searchParams.delete("lesson_id");
+              window.history.replaceState({}, "", url.toString());
+            }
+          }
+        }
+
         let res;
         if (reviewLessonId && reviewMode) {
           // It's a review
@@ -847,17 +1191,26 @@ function PracticeContent() {
 
         if (!res.ok) throw new Error("Failed to start lesson");
         const data: LessonData = await res.json();
+        clearRecoveryState(session.user.id);
+        setLessonIdInUrl(data.lesson_id);
         setLesson(data);
+        setAnswers([]);
+        setCurrentIndex(0);
+        setCurrentAnswer("");
+        setLessonResult(null);
+        setResultRestored(false);
+        setEvaluationError("");
         setPhase(data.lesson_intro ? "intro" : "practicing");
       } catch (err) {
         console.error(err);
+        lessonLoadStartedRef.current = false;
       }
     };
     startLesson();
-  }, [chapterId, searchParams, lesson, getSession]);
+  }, [chapterId, fetchLessonState, getSession, lesson, searchParams, setLessonIdInUrl]);
 
-  const handleAnswerSubmitted = (questionId: number, userAnswer: string) => {
-    const newAnswers = [...answers, { question_id: questionId, user_answer: userAnswer }];
+  const handleAnswerSubmitted = (answer: LessonAnswer) => {
+    const newAnswers = [...answers, answer];
     setAnswers(newAnswers);
 
     const nextIndex = currentIndex + 1;
@@ -869,9 +1222,11 @@ function PracticeContent() {
     }
   };
 
-  const submitLesson = async (finalAnswers: { question_id: number; user_answer: string }[]) => {
+  const submitLesson = async (finalAnswers: LessonAnswer[]) => {
     if (!lesson) return;
     setPhase("evaluating");
+    setEvaluationError("");
+    setLessonIdInUrl(lesson.lesson_id);
 
     const session = await getSession();
     if (!session) return;
@@ -885,15 +1240,68 @@ function PracticeContent() {
         },
         body: JSON.stringify({ answers: finalAnswers }),
       });
+      if (res.status === 409) {
+        setPhase("evaluating");
+        return;
+      }
       if (!res.ok) throw new Error("Failed to complete lesson");
       const result: LessonResult = await res.json();
+      clearRecoveryState(session.user.id);
       setLessonResult(result);
+      setResultRestored(false);
       setPhase("results");
     } catch (err) {
       console.error(err);
-      setPhase("practicing"); // fallback
+      setEvaluationError("採点を完了できませんでした。通信状況を確認して、もう一度お試しください。");
+      setPhase("error");
     }
   };
+
+  useEffect(() => {
+    if (phase !== "evaluating" || !lesson) return;
+
+    let cancelled = false;
+    let timeoutId: number | undefined;
+
+    const poll = async () => {
+      const session = await getSession();
+      if (!session || cancelled) return;
+
+      try {
+        const state = await fetchLessonState(lesson.lesson_id, session.access_token);
+        if (cancelled) return;
+
+        if (state.status === "completed" && state.result) {
+          clearRecoveryState(session.user.id);
+          setLessonResult(state.result);
+          setResultRestored(true);
+          setEvaluationError("");
+          setPhase("results");
+          return;
+        }
+
+        if (state.status === "active") {
+          setEvaluationError("採点が途中で止まった可能性があります。回答は残っているので、もう一度採点できます。");
+          setPhase("error");
+          return;
+        }
+      } catch (err) {
+        console.error(err);
+      }
+
+      if (!cancelled) {
+        timeoutId = window.setTimeout(poll, 3000);
+      }
+    };
+
+    timeoutId = window.setTimeout(poll, 3000);
+    return () => {
+      cancelled = true;
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [fetchLessonState, getSession, lesson, phase]);
 
   if (!chapterId) {
     return (
@@ -958,24 +1366,41 @@ function PracticeContent() {
             <EvaluatingScreen key="evaluating" total={lesson?.total_questions ?? 0} />
           )}
 
+          {phase === "error" && lesson && (
+            <EvaluationErrorScreen
+              key="evaluation-error"
+              message={evaluationError || "採点を完了できませんでした。少し時間をおいて再度お試しください。"}
+              chapterId={chapterId}
+              onRetry={() => submitLesson(answers)}
+            />
+          )}
+
           {phase === "results" && lessonResult && (
             <ResultsPhase
               key="results"
               lessonResult={lessonResult}
               chapterId={chapterId}
+              restored={resultRestored}
               startReviewLesson={async (mode) => {
                 const url = new URL(window.location.href);
                 url.searchParams.set("review_from", lessonResult.lesson_id.toString());
                 url.searchParams.set("review_mode", mode);
                 url.searchParams.delete("scenario"); // clean up
+                url.searchParams.delete("lesson_id");
                 window.history.pushState({}, "", url.toString());
                 
                 // Reset states to run effect again
+                lessonLoadStartedRef.current = false;
+                if (currentUserId) {
+                  clearRecoveryState(currentUserId);
+                }
                 setLesson(null);
                 setAnswers([]);
                 setCurrentIndex(0);
                 setCurrentAnswer("");
                 setLessonResult(null);
+                setResultRestored(false);
+                setEvaluationError("");
                 setPhase("loading");
               }}
             />

@@ -76,10 +76,24 @@ class ScenarioResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class RoadmapNode(BaseModel):
+    type: str  # drill / conversation
+    status: str  # locked / available / completed / needs_retry
+    title: str
+    description: Optional[str] = None
+    scenario_id: Optional[int] = None
+    lesson_id: Optional[int] = None
+    score: Optional[float] = None
+    required_score: Optional[float] = None
+    order_index: int
+    total_attempts: int = 0
+
+
 class ChapterDetailResponse(ChapterResponse):
     weak_grammar_points: List[WeakPointInfo] = []
     recent_attempts: List[RecentAttemptInfo] = []
     scenarios: List[ScenarioResponse] = []
+    roadmap_nodes: List[RoadmapNode] = []
 
 
 # Question Schemas
@@ -153,10 +167,12 @@ class LessonResponse(BaseModel):
     lesson_id: int
     chapter_id: int
     scenario_id: Optional[int] = None
+    lesson_type: str = "drill"
     is_review: bool = False
     lesson_intro: Optional[LessonIntro] = None
     questions: List[LessonQuestionInfo]
     total_questions: int
+    time_limit_seconds: int = 20
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -164,6 +180,8 @@ class LessonResponse(BaseModel):
 class LessonAnswerItem(BaseModel):
     question_id: int
     user_answer: str
+    timed_out: bool = False
+    response_time_ms: Optional[int] = None
 
 
 class LessonReviewRequest(BaseModel):
@@ -187,6 +205,8 @@ class LessonAnswerResult(BaseModel):
     grammar_point: str
     alternative_expressions: List[str] = []
     naturalness_tips: List[str] = []
+    timed_out: bool = False
+    response_time_ms: Optional[int] = None
 
 
 class LessonCompleteResponse(BaseModel):
@@ -200,6 +220,13 @@ class LessonCompleteResponse(BaseModel):
     chapter_mastered: bool = False
     next_chapter_unlocked: bool = False
     results: List[LessonAnswerResult]
+
+
+class LessonStateResponse(BaseModel):
+    lesson_id: int
+    status: str
+    lesson: Optional[LessonResponse] = None
+    result: Optional[LessonCompleteResponse] = None
 
 
 # ─── Lesson History Schemas ───────────────────────────────────────────────────
@@ -347,3 +374,27 @@ class ConversationEvaluationResponse(BaseModel):
     strengths: List[str]
     improvement_areas: List[str]
     alternative_phrases: List[str]
+
+
+class ConversationLessonStartRequest(BaseModel):
+    chapter_id: int
+
+
+class ConversationLessonStartResponse(BaseModel):
+    lesson_id: int
+    chapter_id: int
+    required_score: float = 80.0
+    status: str = "active"
+
+
+class ConversationLessonCompleteRequest(BaseModel):
+    transcript: List[TranscriptEntry]
+
+
+class ConversationLessonCompleteResponse(ConversationEvaluationResponse):
+    lesson_id: int
+    chapter_id: int
+    passed: bool
+    required_score: float = 80.0
+    chapter_mastered: bool = False
+    next_chapter_unlocked: bool = False

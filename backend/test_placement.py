@@ -104,6 +104,39 @@ class PlacementFlowTests(unittest.TestCase):
         self.db.refresh(user)
         return user
 
+    def _ensure_three_scenarios(self, chapter):
+        existing = (
+            self.db.query(models.Scenario)
+            .filter(models.Scenario.chapter_id == chapter.id)
+            .order_by(models.Scenario.order_index)
+            .all()
+        )
+        for index in range(len(existing), 3):
+            scenario = models.Scenario(
+                chapter_id=chapter.id,
+                title=f"{chapter.title} Path {index + 1}",
+                description="Roadmap scenario",
+                order_index=index,
+            )
+            self.db.add(scenario)
+            self.db.flush()
+            for question_index in range(5):
+                self.db.add(models.Question(
+                    japanese_text=f"{scenario.title} question {question_index}",
+                    expected_english_text=f"{scenario.title} answer {question_index}",
+                    grammar_point="roadmap grammar",
+                    difficulty=3,
+                    chapter_id=chapter.id,
+                    scenario_id=scenario.id,
+                ))
+        self.db.commit()
+        return (
+            self.db.query(models.Scenario)
+            .filter(models.Scenario.chapter_id == chapter.id)
+            .order_by(models.Scenario.order_index)
+            .all()
+        )
+
     def test_determine_cefr_level_thresholds(self):
         self.assertEqual(
             placement_service.determine_cefr_level({
@@ -245,6 +278,249 @@ class PlacementFlowTests(unittest.TestCase):
         preferred_count = sum(1 for question in response.questions if question.difficulty in (3, 4))
         self.assertEqual(preferred_count, 4)
         self.assertEqual(response.total_questions, 10)
+
+    def test_lesson_state_reports_active_evaluating_and_completed_result(self):
+        user = self._user(level="B1", placement_status="completed")
+        chapter = self.db.query(models.Chapter).filter(models.Chapter.cefr_level == "B1").first()
+        scenario = self.db.query(models.Scenario).filter(models.Scenario.chapter_id == chapter.id).first()
+        lesson_response = main.start_lesson(
+            schemas.LessonStartRequest(scenario_id=scenario.id),
+            db=self.db,
+            user=user,
+        )
+
+        active_state = main.get_lesson_state(lesson_response.lesson_id, db=self.db, user=user)
+        self.assertEqual(active_state.status, "active")
+        self.assertIsNotNone(active_state.lesson)
+        self.assertIsNone(active_state.result)
+
+        lesson = self.db.query(models.Lesson).filter(models.Lesson.id == lesson_response.lesson_id).first()
+        lesson.status = "evaluating"
+        self.db.commit()
+
+        evaluating_state = main.get_lesson_state(lesson_response.lesson_id, db=self.db, user=user)
+        self.assertEqual(evaluating_state.status, "evaluating")
+        with self.assertRaises(HTTPException) as evaluating_error:
+            main.complete_lesson(
+                lesson_response.lesson_id,
+                schemas.LessonCompleteRequest(
+                    answers=[
+                        schemas.LessonAnswerItem(question_id=question.id, user_answer="Answer")
+                        for question in lesson_response.questions
+                    ],
+                ),
+                db=self.db,
+                user=user,
+            )
+        self.assertEqual(evaluating_error.exception.status_code, 409)
+
+        lesson.status = "active"
+        self.db.commit()
+
+        def fake_evaluate(japanese, expected_english, user_answer, grammar_point):
+            return schemas.EvaluationResponse(
+                is_correct=True,
+                score=80,
+                evaluation_level="Great",
+                feedback_text="ok",
+                expected_english=expected_english,
+                grammar_point=grammar_point,
+            )
+
+        with patch.object(main.ai_service, "evaluate_answer", side_effect=fake_evaluate):
+            main.complete_lesson(
+                lesson_response.lesson_id,
+                schemas.LessonCompleteRequest(
+                    answers=[
+                        schemas.LessonAnswerItem(question_id=question.id, user_answer="Answer")
+                        for question in lesson_response.questions
+                    ],
+                ),
+                db=self.db,
+                user=user,
+            )
+
+        completed_state = main.get_lesson_state(lesson_response.lesson_id, db=self.db, user=user)
+        self.assertEqual(completed_state.status, "completed")
+        self.assertIsNotNone(completed_state.result)
+        self.assertEqual(completed_state.result.total_questions, lesson_response.total_questions)
+        self.assertEqual(completed_state.result.average_score, 80)
+        self.assertEqual(completed_state.result.results[0].evaluation_level, "Great")
+
+    def test_lesson_complete_is_idempotent_after_completion(self):
+        user = self._user(level="B1", placement_status="completed")
+        chapter = self.db.query(models.Chapter).filter(models.Chapter.cefr_level == "B1").first()
+        scenario = self.db.query(models.Scenario).filter(models.Scenario.chapter_id == chapter.id).first()
+        lesson_response = main.start_lesson(
+            schemas.LessonStartRequest(scenario_id=scenario.id),
+            db=self.db,
+            user=user,
+        )
+        request = schemas.LessonCompleteRequest(
+            answers=[
+                schemas.LessonAnswerItem(question_id=question.id, user_answer="Answer")
+                for question in lesson_response.questions
+            ],
+        )
+
+        def fake_evaluate(japanese, expected_english, user_answer, grammar_point):
+            return schemas.EvaluationResponse(
+                is_correct=True,
+                score=90,
+                evaluation_level="Perfect",
+                feedback_text="ok",
+                expected_english=expected_english,
+                grammar_point=grammar_point,
+            )
+
+        with patch.object(main.ai_service, "evaluate_answer", side_effect=fake_evaluate) as mocked_evaluate:
+            first_result = main.complete_lesson(lesson_response.lesson_id, request, db=self.db, user=user)
+            second_result = main.complete_lesson(lesson_response.lesson_id, request, db=self.db, user=user)
+
+        self.assertEqual(mocked_evaluate.call_count, lesson_response.total_questions)
+        self.assertEqual(first_result.average_score, 90)
+        self.assertEqual(second_result.average_score, 90)
+        self.assertEqual(second_result.results[0].evaluation_level, "Perfect")
+
+    def test_roadmap_locks_until_previous_scenario_is_mastered(self):
+        user = self._user(level="B1", placement_status="completed")
+        chapter = self.db.query(models.Chapter).filter(models.Chapter.cefr_level == "B1").first()
+        scenarios = self._ensure_three_scenarios(chapter)
+
+        detail = main.get_chapter_detail(chapter.id, db=self.db, user=user)
+        drill_statuses = [node.status for node in detail.roadmap_nodes if node.type == "drill"]
+        self.assertEqual(drill_statuses, ["available", "locked", "locked"])
+
+        first_progress = self.db.query(models.UserScenarioProgress).filter(
+            models.UserScenarioProgress.user_id == user.id,
+            models.UserScenarioProgress.scenario_id == scenarios[0].id,
+        ).first()
+        first_progress.status = "mastered"
+        self.db.commit()
+
+        detail = main.get_chapter_detail(chapter.id, db=self.db, user=user)
+        drill_statuses = [node.status for node in detail.roadmap_nodes if node.type == "drill"]
+        self.assertEqual(drill_statuses, ["completed", "available", "locked"])
+
+    def test_conversation_node_requires_all_scenarios_and_tracks_retry(self):
+        user = self._user(level="B1", placement_status="completed")
+        chapter = self.db.query(models.Chapter).filter(models.Chapter.cefr_level == "B1").first()
+        scenarios = self._ensure_three_scenarios(chapter)
+        main.apply_placement_unlocks(user, self.db)
+
+        for scenario in scenarios:
+            progress = self.db.query(models.UserScenarioProgress).filter(
+                models.UserScenarioProgress.user_id == user.id,
+                models.UserScenarioProgress.scenario_id == scenario.id,
+            ).first()
+            progress.status = "mastered"
+            progress.proficiency_score = 90
+            progress.total_attempts = 5
+        self.db.commit()
+
+        detail = main.get_chapter_detail(chapter.id, db=self.db, user=user)
+        conversation_node = detail.roadmap_nodes[-1]
+        self.assertEqual(conversation_node.type, "conversation")
+        self.assertEqual(conversation_node.status, "available")
+
+        start = main.start_conversation_lesson(
+            schemas.ConversationLessonStartRequest(chapter_id=chapter.id),
+            db=self.db,
+            user=user,
+        )
+        transcript = [
+            schemas.TranscriptEntry(role="model", text="Hello!"),
+            schemas.TranscriptEntry(role="user", text="I am fine."),
+        ]
+        with patch.object(main.ai_service, "evaluate_conversation_history", return_value={
+            "overall_score": 70,
+            "summary": "惜しいです。",
+            "strengths": [],
+            "improvement_areas": ["もう少し続けましょう。"],
+            "alternative_phrases": [],
+        }):
+            result = main.complete_conversation_lesson(
+                start.lesson_id,
+                schemas.ConversationLessonCompleteRequest(transcript=transcript),
+                db=self.db,
+                user=user,
+            )
+        self.assertFalse(result.passed)
+        self.assertFalse(result.chapter_mastered)
+
+        detail = main.get_chapter_detail(chapter.id, db=self.db, user=user)
+        self.assertEqual(detail.roadmap_nodes[-1].status, "needs_retry")
+
+        retry = main.start_conversation_lesson(
+            schemas.ConversationLessonStartRequest(chapter_id=chapter.id),
+            db=self.db,
+            user=user,
+        )
+        with patch.object(main.ai_service, "evaluate_conversation_history", return_value={
+            "overall_score": 85,
+            "summary": "よくできました。",
+            "strengths": ["自然に返答できました。"],
+            "improvement_areas": [],
+            "alternative_phrases": ["That sounds great."],
+        }):
+            passed_result = main.complete_conversation_lesson(
+                retry.lesson_id,
+                schemas.ConversationLessonCompleteRequest(transcript=transcript),
+                db=self.db,
+                user=user,
+            )
+        self.assertTrue(passed_result.passed)
+        self.assertTrue(passed_result.chapter_mastered)
+
+    def test_blank_timed_out_answer_is_saved_without_ai_evaluation(self):
+        user = self._user(level="B1", placement_status="completed")
+        chapter = self.db.query(models.Chapter).filter(models.Chapter.cefr_level == "B1").first()
+        scenario = self.db.query(models.Scenario).filter(models.Scenario.chapter_id == chapter.id).first()
+        lesson_response = main.start_lesson(
+            schemas.LessonStartRequest(scenario_id=scenario.id),
+            db=self.db,
+            user=user,
+        )
+        answers = [
+            schemas.LessonAnswerItem(
+                question_id=lesson_response.questions[0].id,
+                user_answer="",
+                timed_out=True,
+                response_time_ms=20_000,
+            )
+        ]
+        answers.extend(
+            schemas.LessonAnswerItem(question_id=question.id, user_answer="Answer")
+            for question in lesson_response.questions[1:]
+        )
+
+        def fake_evaluate(japanese, expected_english, user_answer, grammar_point):
+            return schemas.EvaluationResponse(
+                is_correct=True,
+                score=90,
+                evaluation_level="Perfect",
+                feedback_text="ok",
+                expected_english=expected_english,
+                grammar_point=grammar_point,
+            )
+
+        with patch.object(main.ai_service, "evaluate_answer", side_effect=fake_evaluate) as mocked_evaluate:
+            result = main.complete_lesson(
+                lesson_response.lesson_id,
+                schemas.LessonCompleteRequest(answers=answers),
+                db=self.db,
+                user=user,
+            )
+
+        self.assertEqual(mocked_evaluate.call_count, lesson_response.total_questions - 1)
+        self.assertTrue(result.results[0].timed_out)
+        self.assertEqual(result.results[0].score, 0)
+        first_attempt = self.db.query(models.Attempt).filter(
+            models.Attempt.lesson_id == lesson_response.lesson_id,
+            models.Attempt.question_id == lesson_response.questions[0].id,
+        ).first()
+        self.assertTrue(first_attempt.timed_out)
+        self.assertEqual(first_attempt.response_time_ms, 20_000)
 
 
 if __name__ == "__main__":

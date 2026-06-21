@@ -18,6 +18,10 @@ import placement_service
 
 models.Base.metadata.create_all(bind=database.engine)
 
+DRILL_TIME_LIMIT_SECONDS = 20
+MASTERY_SCORE = 80.0
+CONVERSATION_PASSING_SCORE = 80.0
+
 app = FastAPI(title="AI English Composition App", version="3.0.0")
 
 # Configure CORS for Next.js frontend
@@ -114,11 +118,30 @@ def startup_seed():
         except Exception:
             db.rollback()
 
+        try:
+            db.execute(text("ALTER TABLE attempts ADD COLUMN evaluation_level VARCHAR;"))
+            db.commit()
+        except Exception:
+            db.rollback()
+
+        _try_add_column(db, "attempts", "timed_out BOOLEAN DEFAULT 0")
+        _try_add_column(db, "attempts", "response_time_ms INTEGER")
         _try_add_column(db, "users", "cefr_level VARCHAR DEFAULT 'A1'")
         _try_add_column(db, "users", "placement_status VARCHAR DEFAULT 'pending'")
         _try_add_column(db, "users", "placement_score FLOAT")
         _try_add_column(db, "users", "placement_completed_at TIMESTAMP")
         _try_add_column(db, "users", "recommended_chapter_id INTEGER")
+        _try_add_column(db, "user_chapter_progress", "conversation_score FLOAT")
+        _try_add_column(db, "user_chapter_progress", "conversation_attempts INTEGER DEFAULT 0")
+        _try_add_column(db, "user_chapter_progress", "conversation_passed_at TIMESTAMP")
+        _try_add_column(db, "lessons", "lesson_type VARCHAR DEFAULT 'drill'")
+        _try_add_column(db, "lessons", "conversation_score FLOAT")
+        _try_add_column(db, "lessons", "conversation_summary TEXT")
+        _try_add_column(db, "lessons", "conversation_strengths TEXT")
+        _try_add_column(db, "lessons", "conversation_improvement_areas TEXT")
+        _try_add_column(db, "lessons", "conversation_alternative_phrases TEXT")
+        _try_add_column(db, "lessons", "conversation_transcript TEXT")
+        _try_add_column(db, "lessons", "conversation_passed BOOLEAN DEFAULT 0")
         _try_add_column(db, "scenarios", "lesson_intro_title VARCHAR")
         _try_add_column(db, "scenarios", "lesson_intro_body TEXT")
         _try_add_column(db, "scenarios", "lesson_intro_phrases TEXT")
@@ -138,7 +161,7 @@ def startup_seed():
 # ─── Helper: ensure user has chapter progress rows ──────────────────────────
 def ensure_chapter_progress(user: models.User, db: Session):
     """Create UserChapterProgress and UserScenarioProgress rows for any chapters/scenarios the user doesn't have yet."""
-    chapters = db.query(models.Chapter).all()
+    chapters = db.query(models.Chapter).order_by(models.Chapter.number).all()
     # Check chapter progress
     existing_chapter_ids = {
         p.chapter_id for p in
@@ -165,11 +188,16 @@ def ensure_chapter_progress(user: models.User, db: Session):
             )
             db.add(progress)
 
-        scenarios = db.query(models.Scenario).filter(models.Scenario.chapter_id == ch.id).all()
-        for sc in scenarios:
+        scenarios = (
+            db.query(models.Scenario)
+            .filter(models.Scenario.chapter_id == ch.id)
+            .order_by(models.Scenario.order_index)
+            .all()
+        )
+        for index, sc in enumerate(scenarios):
             if sc.id not in existing_scenario_ids:
-                # If chapter 1, its scenarios are available
-                sc_status = "available" if ch.number == 1 else "locked"
+                # Duolingo-style path: only the first node in an available chapter starts open.
+                sc_status = "available" if ch.number == 1 and index == 0 else "locked"
                 sc_progress = models.UserScenarioProgress(
                     user_id=user.id,
                     scenario_id=sc.id,
@@ -178,6 +206,152 @@ def ensure_chapter_progress(user: models.User, db: Session):
                 db.add(sc_progress)
 
     db.commit()
+
+
+def is_mastered_status(status: str | None) -> bool:
+    return status in ("mastered", "completed")
+
+
+def ordered_scenarios(chapter_id: int, db: Session) -> list[models.Scenario]:
+    return (
+        db.query(models.Scenario)
+        .filter(models.Scenario.chapter_id == chapter_id)
+        .order_by(models.Scenario.order_index)
+        .all()
+    )
+
+
+def sync_scenario_unlocks_for_chapter(
+    user_id: str,
+    chapter_id: int,
+    db: Session,
+    chapter_accessible: bool = True,
+):
+    """Keep scenario availability as a single ordered path inside a chapter."""
+    previous_mastered = chapter_accessible
+    for scenario in ordered_scenarios(chapter_id, db):
+        progress = db.query(models.UserScenarioProgress).filter(
+            models.UserScenarioProgress.user_id == user_id,
+            models.UserScenarioProgress.scenario_id == scenario.id,
+        ).first()
+        if not progress:
+            progress = models.UserScenarioProgress(
+                user_id=user_id,
+                scenario_id=scenario.id,
+                status="locked",
+            )
+            db.add(progress)
+            db.flush()
+
+        if not chapter_accessible:
+            if not is_mastered_status(progress.status):
+                progress.status = "locked"
+            previous_mastered = False
+            continue
+
+        if is_mastered_status(progress.status):
+            previous_mastered = True
+            continue
+
+        progress.status = "available" if previous_mastered else "locked"
+        previous_mastered = is_mastered_status(progress.status)
+
+
+def all_scenarios_mastered(user_id: str, chapter_id: int, db: Session) -> bool:
+    scenarios = ordered_scenarios(chapter_id, db)
+    if not scenarios:
+        return False
+    for scenario in scenarios:
+        progress = db.query(models.UserScenarioProgress).filter(
+            models.UserScenarioProgress.user_id == user_id,
+            models.UserScenarioProgress.scenario_id == scenario.id,
+        ).first()
+        if not progress or not is_mastered_status(progress.status):
+            return False
+    return True
+
+
+def conversation_passed(progress: models.UserChapterProgress | None) -> bool:
+    if not progress:
+        return False
+    return bool(
+        progress.conversation_passed_at
+        and (progress.conversation_score or 0) >= CONVERSATION_PASSING_SCORE
+    )
+
+
+def latest_lesson_for_node(
+    user_id: str,
+    chapter_id: int,
+    db: Session,
+    lesson_type: str,
+    scenario_id: int | None = None,
+) -> models.Lesson | None:
+    query = db.query(models.Lesson).filter(
+        models.Lesson.user_id == user_id,
+        models.Lesson.chapter_id == chapter_id,
+        models.Lesson.lesson_type == lesson_type,
+    )
+    if scenario_id is None:
+        query = query.filter(models.Lesson.scenario_id.is_(None))
+    else:
+        query = query.filter(models.Lesson.scenario_id == scenario_id)
+    return query.order_by(models.Lesson.started_at.desc(), models.Lesson.id.desc()).first()
+
+
+def build_chapter_roadmap(
+    user: models.User,
+    chapter: models.Chapter,
+    progress: models.UserChapterProgress | None,
+    db: Session,
+) -> list[schemas.RoadmapNode]:
+    nodes: list[schemas.RoadmapNode] = []
+    for scenario in ordered_scenarios(chapter.id, db):
+        sc_progress = db.query(models.UserScenarioProgress).filter(
+            models.UserScenarioProgress.user_id == user.id,
+            models.UserScenarioProgress.scenario_id == scenario.id,
+        ).first()
+        latest_lesson = latest_lesson_for_node(user.id, chapter.id, db, "drill", scenario.id)
+        raw_status = sc_progress.status if sc_progress else "locked"
+        status = "completed" if is_mastered_status(raw_status) else raw_status
+        nodes.append(schemas.RoadmapNode(
+            type="drill",
+            status=status,
+            title=scenario.title,
+            description=scenario.description,
+            scenario_id=scenario.id,
+            lesson_id=latest_lesson.id if latest_lesson else None,
+            score=round(sc_progress.proficiency_score, 1) if sc_progress else 0.0,
+            required_score=MASTERY_SCORE,
+            order_index=scenario.order_index,
+            total_attempts=sc_progress.total_attempts if sc_progress else 0,
+        ))
+
+    conversation_lesson = latest_lesson_for_node(user.id, chapter.id, db, "conversation")
+    scenarios_done = all_scenarios_mastered(user.id, chapter.id, db)
+    if conversation_passed(progress):
+        conversation_status = "completed"
+    elif scenarios_done and progress and (progress.conversation_attempts or 0) > 0:
+        conversation_status = "needs_retry"
+    elif scenarios_done:
+        conversation_status = "available"
+    else:
+        conversation_status = "locked"
+
+    nodes.append(schemas.RoadmapNode(
+        type="conversation",
+        status=conversation_status,
+        title="章末スピーキング実践",
+        description="この章で覚えた表現を使って、AIとリアルタイムで会話します。",
+        scenario_id=None,
+        lesson_id=conversation_lesson.id if conversation_lesson else None,
+        score=round(progress.conversation_score, 1) if progress and progress.conversation_score is not None else None,
+        required_score=CONVERSATION_PASSING_SCORE,
+        order_index=len(nodes),
+        total_attempts=(progress.conversation_attempts or 0) if progress else 0,
+    ))
+
+    return nodes
 
 
 def find_recommended_chapter(level: str, db: Session) -> models.Chapter | None:
@@ -217,19 +391,13 @@ def apply_placement_unlocks(user: models.User, db: Session):
         elif progress.status != "mastered":
             progress.status = "locked"
 
-    scenarios = db.query(models.Scenario).all()
-    for scenario in scenarios:
-        sc_progress = db.query(models.UserScenarioProgress).filter(
-            models.UserScenarioProgress.user_id == user.id,
-            models.UserScenarioProgress.scenario_id == scenario.id,
-        ).first()
-        if not sc_progress:
-            continue
-        if chapter_access.get(scenario.chapter_id, False):
-            if sc_progress.status == "locked":
-                sc_progress.status = "available"
-        elif sc_progress.status != "mastered":
-            sc_progress.status = "locked"
+    for chapter in chapters:
+        sync_scenario_unlocks_for_chapter(
+            user.id,
+            chapter.id,
+            db,
+            chapter_accessible=chapter_access.get(chapter.id, False),
+        )
 
     recommended = find_recommended_chapter(user.cefr_level, db)
     user.recommended_chapter_id = recommended.id if recommended else None
@@ -295,11 +463,170 @@ def build_lesson_response(lesson: models.Lesson, db: Session) -> schemas.LessonR
         lesson_id=lesson.id,
         chapter_id=lesson.chapter_id,
         scenario_id=lesson.scenario_id,
+        lesson_type=lesson.lesson_type or "drill",
         is_review=lesson.is_review,
         lesson_intro=serialize_lesson_intro(scenario, chapter) if scenario and chapter else None,
         questions=question_infos,
         total_questions=lesson.total_questions,
+        time_limit_seconds=DRILL_TIME_LIMIT_SECONDS,
     )
+
+
+def evaluation_level_from_score(score: float | None) -> str:
+    normalized_score = float(score or 0)
+    if normalized_score >= 90:
+        return "Perfect"
+    if normalized_score >= 70:
+        return "Great"
+    if normalized_score >= 50:
+        return "Good"
+    return "Try Again"
+
+
+def blank_timeout_evaluation(question: models.Question) -> schemas.EvaluationResponse:
+    return schemas.EvaluationResponse(
+        is_correct=False,
+        score=0.0,
+        evaluation_level="Try Again",
+        feedback_text="時間切れです。まずは主語と動詞だけでも20秒以内に口から出す練習をしましょう。",
+        expected_english=question.expected_english_text,
+        grammar_point=question.grammar_point,
+        alternative_expressions=[],
+        naturalness_tips=["完璧な文を待たず、短い英語で言い始めることを優先しましょう。"],
+    )
+
+
+def parse_json_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if isinstance(item, (str, int, float))]
+
+
+def build_lesson_complete_response(
+    lesson: models.Lesson,
+    db: Session,
+    chapter_mastered: bool | None = None,
+    next_chapter_unlocked: bool = False,
+) -> schemas.LessonCompleteResponse:
+    lesson_questions = sorted(lesson.questions, key=lambda lq: lq.order_index)
+    attempts = db.query(models.Attempt).filter(
+        models.Attempt.lesson_id == lesson.id,
+        models.Attempt.user_id == lesson.user_id,
+    ).all()
+    attempts_by_question_id = {attempt.question_id: attempt for attempt in attempts}
+
+    results: list[schemas.LessonAnswerResult] = []
+    correct_count = 0
+    total_score = 0.0
+
+    for lesson_question in lesson_questions:
+        question = lesson_question.question
+        if not question:
+            continue
+        attempt = attempts_by_question_id.get(question.id)
+        if not attempt:
+            continue
+
+        score = attempt.score or 0
+        if attempt.is_correct:
+            correct_count += 1
+        total_score += score
+
+        results.append(schemas.LessonAnswerResult(
+            question_id=question.id,
+            order_index=lesson_question.order_index,
+            japanese_text=question.japanese_text,
+            user_answer=attempt.user_answer or "",
+            is_correct=bool(attempt.is_correct),
+            score=score,
+            evaluation_level=attempt.evaluation_level or evaluation_level_from_score(score),
+            feedback_text=attempt.ai_feedback or "",
+            expected_english=question.expected_english_text,
+            grammar_point=attempt.grammar_point or question.grammar_point,
+            alternative_expressions=parse_json_list(attempt.alternative_expressions),
+            naturalness_tips=parse_json_list(attempt.naturalness_tips),
+            timed_out=bool(attempt.timed_out),
+            response_time_ms=attempt.response_time_ms,
+        ))
+
+    answered_count = len(results)
+    accuracy = round((correct_count / answered_count * 100) if answered_count > 0 else 0, 1)
+    avg_score = round(total_score / answered_count if answered_count > 0 else 0, 1)
+
+    if chapter_mastered is None:
+        progress = db.query(models.UserChapterProgress).filter(
+            models.UserChapterProgress.user_id == lesson.user_id,
+            models.UserChapterProgress.chapter_id == lesson.chapter_id,
+        ).first()
+        chapter_mastered = bool(progress and progress.status == "mastered")
+
+    results.sort(key=lambda result: result.order_index)
+    return schemas.LessonCompleteResponse(
+        lesson_id=lesson.id,
+        chapter_id=lesson.chapter_id,
+        scenario_id=lesson.scenario_id,
+        total_questions=answered_count,
+        correct_count=correct_count,
+        accuracy_rate=accuracy,
+        average_score=avg_score,
+        chapter_mastered=chapter_mastered,
+        next_chapter_unlocked=next_chapter_unlocked,
+        results=results,
+    )
+
+
+def build_conversation_complete_response(
+    lesson: models.Lesson,
+    chapter_mastered: bool | None = None,
+    next_chapter_unlocked: bool = False,
+) -> schemas.ConversationLessonCompleteResponse:
+    score = float(lesson.conversation_score or 0)
+    return schemas.ConversationLessonCompleteResponse(
+        lesson_id=lesson.id,
+        chapter_id=lesson.chapter_id,
+        overall_score=score,
+        passed=bool(lesson.conversation_passed),
+        required_score=CONVERSATION_PASSING_SCORE,
+        summary=lesson.conversation_summary or "",
+        strengths=parse_json_list(lesson.conversation_strengths),
+        improvement_areas=parse_json_list(lesson.conversation_improvement_areas),
+        alternative_phrases=parse_json_list(lesson.conversation_alternative_phrases),
+        chapter_mastered=bool(chapter_mastered) if chapter_mastered is not None else False,
+        next_chapter_unlocked=next_chapter_unlocked,
+    )
+
+
+def finalize_evaluating_lesson_if_ready(
+    lesson: models.Lesson,
+    user: models.User,
+    db: Session,
+) -> bool:
+    if lesson.status != "evaluating":
+        return False
+
+    attempts_count = db.query(models.Attempt).filter(
+        models.Attempt.lesson_id == lesson.id,
+        models.Attempt.user_id == user.id,
+    ).count()
+    if attempts_count < lesson.total_questions:
+        return False
+
+    if lesson.scenario_id:
+        check_scenario_mastery(user.id, lesson.scenario_id, db)
+    check_chapter_mastery(user.id, lesson.chapter_id, db)
+    update_overall_proficiency(user, db)
+
+    lesson.status = "completed"
+    lesson.completed_at = lesson.completed_at or datetime.datetime.utcnow()
+    db.commit()
+    db.refresh(lesson)
+    return True
 
 
 # ─── Helper: get weak grammar points for a chapter ──────────────────────────
@@ -347,8 +674,11 @@ def check_scenario_mastery(user_id: str, scenario_id: int, db: Session) -> bool:
     if not progress or progress.status == "mastered":
         return False
         
-    if progress.proficiency_score >= 80 and progress.total_attempts >= 5:
+    if progress.proficiency_score >= MASTERY_SCORE and progress.total_attempts >= 5:
         progress.status = "mastered"
+        scenario = db.query(models.Scenario).filter(models.Scenario.id == scenario_id).first()
+        if scenario:
+            sync_scenario_unlocks_for_chapter(user_id, scenario.chapter_id, db, chapter_accessible=True)
         db.commit()
         return True
     return False
@@ -357,7 +687,7 @@ def check_scenario_mastery(user_id: str, scenario_id: int, db: Session) -> bool:
 def check_chapter_mastery(user_id: str, chapter_id: int, db: Session) -> dict:
     """
     Check if a chapter should be marked as mastered and unlock next.
-    Mastery condition: All scenarios in the chapter must be "mastered" (score >= 80)
+    Mastery condition: all scenarios are mastered and chapter-end conversation is passed.
     Returns dict with mastered and next_chapter_unlocked flags.
     """
     result = {"mastered": False, "next_chapter_unlocked": False}
@@ -374,22 +704,10 @@ def check_chapter_mastery(user_id: str, chapter_id: int, db: Session) -> dict:
     if not chapter:
         return result
 
-    scenarios = db.query(models.Scenario).filter(models.Scenario.chapter_id == chapter_id).all()
-    if not scenarios:
+    if not all_scenarios_mastered(user_id, chapter_id, db):
         return result
 
-    # Check if all scenarios are mastered
-    all_mastered = True
-    for sc in scenarios:
-        sc_prog = db.query(models.UserScenarioProgress).filter(
-            models.UserScenarioProgress.user_id == user_id,
-            models.UserScenarioProgress.scenario_id == sc.id
-        ).first()
-        if not sc_prog or sc_prog.status != "mastered":
-            all_mastered = False
-            break
-
-    if not all_mastered:
+    if not conversation_passed(progress):
         return result
 
     # Mark as mastered
@@ -411,15 +729,7 @@ def check_chapter_mastery(user_id: str, chapter_id: int, db: Session) -> dict:
             next_progress.status = "available"
             result["next_chapter_unlocked"] = True
             
-            # Unlock scenarios for next chapter
-            next_scenarios = db.query(models.Scenario).filter(models.Scenario.chapter_id == next_chapter.id).all()
-            for n_sc in next_scenarios:
-                n_sc_prog = db.query(models.UserScenarioProgress).filter(
-                    models.UserScenarioProgress.user_id == user_id,
-                    models.UserScenarioProgress.scenario_id == n_sc.id
-                ).first()
-                if n_sc_prog and n_sc_prog.status == "locked":
-                    n_sc_prog.status = "available"
+            sync_scenario_unlocks_for_chapter(user_id, next_chapter.id, db, chapter_accessible=True)
 
     db.commit()
     return result
@@ -700,7 +1010,7 @@ def get_chapter_detail(
     user: models.User = Depends(auth.get_current_user)
 ):
     """Get chapter detail with weak points and recent attempts."""
-    ensure_chapter_progress(user, db)
+    apply_placement_unlocks(user, db)
 
     chapter = db.query(models.Chapter).filter(models.Chapter.id == chapter_id).first()
     if not chapter:
@@ -770,6 +1080,7 @@ def get_chapter_detail(
         weak_grammar_points=weak_points,
         recent_attempts=recent_attempts,
         scenarios=scenario_responses,
+        roadmap_nodes=build_chapter_roadmap(user, chapter, progress, db),
     )
 
 
@@ -928,6 +1239,168 @@ def review_lesson(
     return build_lesson_response(new_lesson, db)
 
 
+@app.get("/api/lessons/{lesson_id}/state", response_model=schemas.LessonStateResponse)
+def get_lesson_state(
+    lesson_id: int,
+    db: Session = Depends(database.get_db),
+    user: models.User = Depends(auth.get_current_user),
+):
+    lesson = db.query(models.Lesson).filter(
+        models.Lesson.id == lesson_id,
+        models.Lesson.user_id == user.id,
+    ).first()
+    if not lesson:
+        raise HTTPException(status_code=404, detail="Lesson not found")
+
+    if lesson.status == "evaluating":
+        finalize_evaluating_lesson_if_ready(lesson, user, db)
+
+    result = None
+    if lesson.status == "completed":
+        result = build_lesson_complete_response(lesson, db)
+
+    return schemas.LessonStateResponse(
+        lesson_id=lesson.id,
+        status=lesson.status,
+        lesson=build_lesson_response(lesson, db),
+        result=result,
+    )
+
+
+@app.post("/api/lessons/start-conversation", response_model=schemas.ConversationLessonStartResponse)
+def start_conversation_lesson(
+    req: schemas.ConversationLessonStartRequest,
+    db: Session = Depends(database.get_db),
+    user: models.User = Depends(auth.get_current_user),
+):
+    if user.placement_status != "completed":
+        raise HTTPException(status_code=403, detail="Placement test must be completed before starting lessons.")
+
+    apply_placement_unlocks(user, db)
+
+    chapter = db.query(models.Chapter).filter(models.Chapter.id == req.chapter_id).first()
+    if not chapter:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+
+    progress = db.query(models.UserChapterProgress).filter(
+        models.UserChapterProgress.user_id == user.id,
+        models.UserChapterProgress.chapter_id == chapter.id,
+    ).first()
+    if not progress or progress.status == "locked":
+        raise HTTPException(status_code=403, detail="This chapter is still locked.")
+
+    if not all_scenarios_mastered(user.id, chapter.id, db):
+        raise HTTPException(status_code=403, detail="Finish the drill lessons before starting conversation practice.")
+
+    if progress.status == "available":
+        progress.status = "in_progress"
+
+    lesson = models.Lesson(
+        user_id=user.id,
+        chapter_id=chapter.id,
+        scenario_id=None,
+        lesson_type="conversation",
+        total_questions=0,
+    )
+    db.add(lesson)
+    db.commit()
+    db.refresh(lesson)
+
+    return schemas.ConversationLessonStartResponse(
+        lesson_id=lesson.id,
+        chapter_id=chapter.id,
+        required_score=CONVERSATION_PASSING_SCORE,
+        status=lesson.status,
+    )
+
+
+@app.post(
+    "/api/lessons/{lesson_id}/complete-conversation",
+    response_model=schemas.ConversationLessonCompleteResponse,
+)
+def complete_conversation_lesson(
+    lesson_id: int,
+    req: schemas.ConversationLessonCompleteRequest,
+    db: Session = Depends(database.get_db),
+    user: models.User = Depends(auth.get_current_user),
+):
+    lesson = db.query(models.Lesson).filter(
+        models.Lesson.id == lesson_id,
+        models.Lesson.user_id == user.id,
+        models.Lesson.lesson_type == "conversation",
+    ).first()
+    if not lesson:
+        raise HTTPException(status_code=404, detail="Conversation lesson not found")
+    if lesson.status == "completed":
+        return build_conversation_complete_response(lesson)
+
+    if len(req.transcript) <= 1:
+        raise HTTPException(status_code=400, detail="Conversation transcript is too short to evaluate.")
+
+    chapter = db.query(models.Chapter).filter(models.Chapter.id == lesson.chapter_id).first()
+    if not chapter:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+
+    if not all_scenarios_mastered(user.id, chapter.id, db):
+        raise HTTPException(status_code=403, detail="Finish the drill lessons before completing conversation practice.")
+
+    questions = db.query(models.Question).filter(models.Question.chapter_id == chapter.id).all()
+    phrases = [question.expected_english_text for question in questions]
+    transcript_payload = [entry.model_dump() for entry in req.transcript]
+
+    feedback = ai_service.evaluate_conversation_history(
+        transcript=req.transcript,
+        chapter_title=chapter.title,
+        phrases=phrases[:20],
+    )
+    score = float(feedback.get("overall_score", 0) or 0)
+    strengths = feedback.get("strengths", [])
+    improvement_areas = feedback.get("improvement_areas", [])
+    alternative_phrases = feedback.get("alternative_phrases", [])
+    passed = score >= CONVERSATION_PASSING_SCORE
+    now = datetime.datetime.utcnow()
+
+    progress = db.query(models.UserChapterProgress).filter(
+        models.UserChapterProgress.user_id == user.id,
+        models.UserChapterProgress.chapter_id == chapter.id,
+    ).first()
+    if not progress:
+        progress = models.UserChapterProgress(
+            user_id=user.id,
+            chapter_id=chapter.id,
+            status="in_progress",
+        )
+        db.add(progress)
+        db.flush()
+
+    progress.conversation_attempts = (progress.conversation_attempts or 0) + 1
+    progress.conversation_score = score
+    progress.last_attempted_at = now
+    if passed:
+        progress.conversation_passed_at = now
+
+    lesson.conversation_score = score
+    lesson.conversation_summary = feedback.get("summary", "")
+    lesson.conversation_strengths = json.dumps(strengths, ensure_ascii=False)
+    lesson.conversation_improvement_areas = json.dumps(improvement_areas, ensure_ascii=False)
+    lesson.conversation_alternative_phrases = json.dumps(alternative_phrases, ensure_ascii=False)
+    lesson.conversation_transcript = json.dumps(transcript_payload, ensure_ascii=False)
+    lesson.conversation_passed = passed
+    lesson.status = "completed"
+    lesson.completed_at = now
+    db.commit()
+
+    mastery_result = check_chapter_mastery(user.id, chapter.id, db)
+    update_overall_proficiency(user, db)
+    db.refresh(lesson)
+
+    return build_conversation_complete_response(
+        lesson,
+        chapter_mastered=mastery_result["mastered"],
+        next_chapter_unlocked=mastery_result["next_chapter_unlocked"],
+    )
+
+
 @app.post("/api/lessons/{lesson_id}/complete", response_model=schemas.LessonCompleteResponse)
 def complete_lesson(
     lesson_id: int,
@@ -945,8 +1418,20 @@ def complete_lesson(
     ).first()
     if not lesson:
         raise HTTPException(status_code=404, detail="Lesson not found")
+    if (lesson.lesson_type or "drill") != "drill":
+        raise HTTPException(status_code=400, detail="Use the conversation completion endpoint for this lesson.")
     if lesson.status == "completed":
-        raise HTTPException(status_code=400, detail="Lesson already completed")
+        return build_lesson_complete_response(lesson, db)
+    if lesson.status == "evaluating":
+        if finalize_evaluating_lesson_if_ready(lesson, user, db):
+            return build_lesson_complete_response(lesson, db)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "status": "evaluating",
+                "message": "Lesson is already being evaluated",
+            },
+        )
 
     # Validate the submitted answer set before calling AI or mutating progress.
     lesson_questions = sorted(lesson.questions, key=lambda lq: lq.order_index)
@@ -970,115 +1455,143 @@ def complete_lesson(
             },
         )
 
-    answers_by_question_id = {}
+    answers_by_question_id: dict[int, schemas.LessonAnswerItem] = {}
     for answer in req.answers:
         user_answer = answer.user_answer.strip()
-        if not user_answer:
+        if not user_answer and not answer.timed_out:
             raise HTTPException(status_code=400, detail="Answers cannot be blank")
-        answers_by_question_id[answer.question_id] = user_answer
+        answers_by_question_id[answer.question_id] = answer
+
+    lesson.status = "evaluating"
+    db.commit()
+    db.refresh(lesson)
 
     results = []
     correct_count = 0
     total_score = 0.0
 
-    for lq in lesson_questions:
-        question = lq.question
-        if not question:
-            raise HTTPException(status_code=500, detail="Lesson has missing question data")
-        user_answer = answers_by_question_id[question.id]
+    try:
+        for lq in lesson_questions:
+            question = lq.question
+            if not question:
+                raise HTTPException(status_code=500, detail="Lesson has missing question data")
+            submitted_answer = answers_by_question_id[question.id]
+            user_answer = submitted_answer.user_answer.strip()
+            response_time_ms = (
+                max(0, submitted_answer.response_time_ms)
+                if submitted_answer.response_time_ms is not None
+                else None
+            )
 
-        # Evaluate with AI
-        eval_result = ai_service.evaluate_answer(
-            japanese=question.japanese_text,
-            expected_english=question.expected_english_text,
-            user_answer=user_answer,
-            grammar_point=question.grammar_point,
-        )
+            if submitted_answer.timed_out and not user_answer:
+                eval_result = blank_timeout_evaluation(question)
+            else:
+                eval_result = ai_service.evaluate_answer(
+                    japanese=question.japanese_text,
+                    expected_english=question.expected_english_text,
+                    user_answer=user_answer,
+                    grammar_point=question.grammar_point,
+                )
 
-        # Save attempt
-        attempt = models.Attempt(
-            user_id=user.id,
-            question_id=question.id,
-            lesson_id=lesson.id,
-            user_answer=user_answer,
-            is_correct=eval_result.is_correct,
-            ai_feedback=eval_result.feedback_text,
-            alternative_expressions=json.dumps(eval_result.alternative_expressions, ensure_ascii=False),
-            naturalness_tips=json.dumps(eval_result.naturalness_tips, ensure_ascii=False),
-            score=eval_result.score,
-            grammar_point=question.grammar_point,
-            chapter_id=question.chapter_id,
-        )
-        db.add(attempt)
+            # Save attempt
+            attempt = models.Attempt(
+                user_id=user.id,
+                question_id=question.id,
+                lesson_id=lesson.id,
+                user_answer=user_answer,
+                is_correct=eval_result.is_correct,
+                ai_feedback=eval_result.feedback_text,
+                evaluation_level=eval_result.evaluation_level,
+                alternative_expressions=json.dumps(eval_result.alternative_expressions, ensure_ascii=False),
+                naturalness_tips=json.dumps(eval_result.naturalness_tips, ensure_ascii=False),
+                score=eval_result.score,
+                timed_out=submitted_answer.timed_out,
+                response_time_ms=response_time_ms,
+                grammar_point=question.grammar_point,
+                chapter_id=question.chapter_id,
+            )
+            db.add(attempt)
 
-        # Update scenario progress
+            # Update scenario progress
+            if lesson.scenario_id:
+                sc_progress = db.query(models.UserScenarioProgress).filter(
+                    models.UserScenarioProgress.user_id == user.id,
+                    models.UserScenarioProgress.scenario_id == lesson.scenario_id
+                ).first()
+                if sc_progress:
+                    sc_progress.total_attempts += 1
+                    if eval_result.is_correct:
+                        sc_progress.correct_attempts += 1
+
+                    # EMA for scenario score
+                    alpha = 0.3
+                    sc_progress.proficiency_score = round(
+                        (1 - alpha) * sc_progress.proficiency_score + alpha * eval_result.score, 1
+                    )
+
+            # Update chapter progress
+            if question.chapter_id:
+                progress = db.query(models.UserChapterProgress).filter(
+                    models.UserChapterProgress.user_id == user.id,
+                    models.UserChapterProgress.chapter_id == question.chapter_id
+                ).first()
+                if progress:
+                    progress.total_attempts += 1
+                    if eval_result.is_correct:
+                        progress.correct_attempts += 1
+
+                    # Weighted updates for chapter score
+                    alpha = 0.1 # less weight for overall chapter score per attempt
+                    progress.proficiency_score = round(
+                        (1 - alpha) * progress.proficiency_score + alpha * eval_result.score, 1
+                    )
+                    progress.last_attempted_at = datetime.datetime.utcnow()
+
+            if eval_result.is_correct:
+                correct_count += 1
+            total_score += eval_result.score
+
+            results.append(schemas.LessonAnswerResult(
+                question_id=question.id,
+                order_index=lq.order_index,
+                japanese_text=question.japanese_text,
+                user_answer=user_answer,
+                is_correct=eval_result.is_correct,
+                score=eval_result.score,
+                evaluation_level=eval_result.evaluation_level,
+                feedback_text=eval_result.feedback_text,
+                expected_english=eval_result.expected_english,
+                grammar_point=eval_result.grammar_point,
+                alternative_expressions=eval_result.alternative_expressions,
+                naturalness_tips=eval_result.naturalness_tips,
+                timed_out=submitted_answer.timed_out,
+                response_time_ms=response_time_ms,
+            ))
+
+        db.commit()
+
+        # Check mastery
         if lesson.scenario_id:
-            sc_progress = db.query(models.UserScenarioProgress).filter(
-                models.UserScenarioProgress.user_id == user.id,
-                models.UserScenarioProgress.scenario_id == lesson.scenario_id
-            ).first()
-            if sc_progress:
-                sc_progress.total_attempts += 1
-                if eval_result.is_correct:
-                    sc_progress.correct_attempts += 1
-                
-                # EMA for scenario score
-                alpha = 0.3
-                sc_progress.proficiency_score = round(
-                    (1 - alpha) * sc_progress.proficiency_score + alpha * eval_result.score, 1
-                )
+            check_scenario_mastery(user.id, lesson.scenario_id, db)
+        mastery_result = check_chapter_mastery(user.id, lesson.chapter_id, db)
 
-        # Update chapter progress
-        if question.chapter_id:
-            progress = db.query(models.UserChapterProgress).filter(
-                models.UserChapterProgress.user_id == user.id,
-                models.UserChapterProgress.chapter_id == question.chapter_id
-            ).first()
-            if progress:
-                progress.total_attempts += 1
-                if eval_result.is_correct:
-                    progress.correct_attempts += 1
+        # Update overall proficiency
+        update_overall_proficiency(user, db)
 
-                # Weighted updates for chapter score
-                alpha = 0.1 # less weight for overall chapter score per attempt
-                progress.proficiency_score = round(
-                    (1 - alpha) * progress.proficiency_score + alpha * eval_result.score, 1
-                )
-                progress.last_attempted_at = datetime.datetime.utcnow()
-
-        if eval_result.is_correct:
-            correct_count += 1
-        total_score += eval_result.score
-
-        results.append(schemas.LessonAnswerResult(
-            question_id=question.id,
-            order_index=lq.order_index,
-            japanese_text=question.japanese_text,
-            user_answer=user_answer,
-            is_correct=eval_result.is_correct,
-            score=eval_result.score,
-            evaluation_level=eval_result.evaluation_level,
-            feedback_text=eval_result.feedback_text,
-            expected_english=eval_result.expected_english,
-            grammar_point=eval_result.grammar_point,
-            alternative_expressions=eval_result.alternative_expressions,
-            naturalness_tips=eval_result.naturalness_tips,
-        ))
-
-    db.commit()
-
-    # Check mastery
-    if lesson.scenario_id:
-        check_scenario_mastery(user.id, lesson.scenario_id, db)
-    mastery_result = check_chapter_mastery(user.id, lesson.chapter_id, db)
-
-    # Update overall proficiency
-    update_overall_proficiency(user, db)
-
-    # Mark lesson as completed
-    lesson.status = "completed"
-    lesson.completed_at = datetime.datetime.utcnow()
-    db.commit()
+        # Mark lesson as completed
+        lesson.status = "completed"
+        lesson.completed_at = datetime.datetime.utcnow()
+        db.commit()
+    except Exception:
+        db.rollback()
+        failed_lesson = db.query(models.Lesson).filter(
+            models.Lesson.id == lesson_id,
+            models.Lesson.user_id == user.id,
+        ).first()
+        if failed_lesson and failed_lesson.status == "evaluating":
+            failed_lesson.status = "active"
+            db.commit()
+        raise
 
     answered_count = len(results)
     accuracy = round((correct_count / answered_count * 100) if answered_count > 0 else 0, 1)
@@ -1221,7 +1734,7 @@ def get_lesson_detail(
             user_answer=a.user_answer,
             is_correct=a.is_correct,
             score=a.score or 0,
-            evaluation_level=a.ai_feedback.split("\\n")[0] if a.ai_feedback else "",
+            evaluation_level=a.evaluation_level or evaluation_level_from_score(a.score),
             feedback_text=a.ai_feedback or "",
             grammar_point=a.grammar_point,
             alternative_expressions=alt_exprs,

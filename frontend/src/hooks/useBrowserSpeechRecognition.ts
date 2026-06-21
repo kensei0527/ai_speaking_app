@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-const RESTART_DELAY_MS = 250;
+const RESTART_DELAY_MS = 750;
+const FINAL_TRANSCRIPT_COMMIT_DELAY_MS = 1600;
 
 interface UseBrowserSpeechRecognitionOptions {
   lang?: string;
@@ -50,6 +51,8 @@ export function useBrowserSpeechRecognition({
   const wantsListeningRef = useRef(false);
   const listeningRef = useRef(false);
   const restartTimerRef = useRef<number | null>(null);
+  const finalCommitTimerRef = useRef<number | null>(null);
+  const finalTranscriptBufferRef = useRef("");
   const requestStartRef = useRef<() => void>(() => {});
   const onFinalTranscriptRef = useRef(onFinalTranscript);
 
@@ -81,6 +84,44 @@ export function useBrowserSpeechRecognition({
       restartTimerRef.current = null;
     }
   }, []);
+
+  const clearFinalCommitTimer = useCallback(() => {
+    if (finalCommitTimerRef.current !== null) {
+      window.clearTimeout(finalCommitTimerRef.current);
+      finalCommitTimerRef.current = null;
+    }
+  }, []);
+
+  const flushFinalTranscript = useCallback(() => {
+    clearFinalCommitTimer();
+
+    const cleanedTranscript = finalTranscriptBufferRef.current.trim();
+    finalTranscriptBufferRef.current = "";
+    setInterimTranscript("");
+
+    if (cleanedTranscript) {
+      onFinalTranscriptRef.current(cleanedTranscript);
+    }
+
+    return cleanedTranscript;
+  }, [clearFinalCommitTimer]);
+
+  const queueFinalTranscript = useCallback(
+    (text: string) => {
+      const cleanedText = text.trim();
+      if (!cleanedText) return;
+
+      finalTranscriptBufferRef.current = finalTranscriptBufferRef.current
+        ? `${finalTranscriptBufferRef.current} ${cleanedText}`
+        : cleanedText;
+
+      clearFinalCommitTimer();
+      finalCommitTimerRef.current = window.setTimeout(() => {
+        flushFinalTranscript();
+      }, FINAL_TRANSCRIPT_COMMIT_DELAY_MS);
+    },
+    [clearFinalCommitTimer, flushFinalTranscript]
+  );
 
   const createRecognition = useCallback(() => {
     const Recognition = getSpeechRecognitionConstructor();
@@ -115,22 +156,23 @@ export function useBrowserSpeechRecognition({
 
       const cleanedFinalTranscript = finalTranscript.trim();
       if (cleanedFinalTranscript) {
-        onFinalTranscriptRef.current(cleanedFinalTranscript);
+        queueFinalTranscript(cleanedFinalTranscript);
       }
-      setInterimTranscript(interim.trim());
+
+      const pendingTranscript = finalTranscriptBufferRef.current.trim();
+      const cleanedInterim = interim.trim();
+      setInterimTranscript(
+        [pendingTranscript, cleanedInterim].filter(Boolean).join(" ")
+      );
     };
 
     recognition.onerror = (event) => {
       if (event.error === "aborted" || event.error === "no-speech") return;
 
+      wantsListeningRef.current = false;
+      clearRestartTimer();
+      setListening(false);
       setError(event.message || getSpeechErrorMessage(event.error));
-      if (
-        event.error === "not-allowed" ||
-        event.error === "service-not-allowed" ||
-        event.error === "audio-capture"
-      ) {
-        wantsListeningRef.current = false;
-      }
     };
 
     recognition.onend = () => {
@@ -144,7 +186,7 @@ export function useBrowserSpeechRecognition({
     };
 
     return recognition;
-  }, [clearRestartTimer, lang, setListening]);
+  }, [clearRestartTimer, lang, queueFinalTranscript, setListening]);
 
   const start = useCallback(() => {
     wantsListeningRef.current = true;
@@ -159,6 +201,7 @@ export function useBrowserSpeechRecognition({
     if (listeningRef.current) return;
 
     try {
+      setListening(true);
       recognition.start();
     } catch (err) {
       if (err instanceof DOMException && err.name === "InvalidStateError") return;
@@ -172,7 +215,7 @@ export function useBrowserSpeechRecognition({
   const stop = useCallback(() => {
     wantsListeningRef.current = false;
     clearRestartTimer();
-    resetInterim();
+    flushFinalTranscript();
 
     const recognition = recognitionRef.current;
     if (!recognition) {
@@ -186,7 +229,7 @@ export function useBrowserSpeechRecognition({
       recognition.abort();
     }
     setListening(false);
-  }, [clearRestartTimer, resetInterim, setListening]);
+  }, [clearRestartTimer, flushFinalTranscript, setListening]);
 
   useEffect(() => {
     requestStartRef.current = start;
@@ -196,9 +239,10 @@ export function useBrowserSpeechRecognition({
     return () => {
       wantsListeningRef.current = false;
       clearRestartTimer();
+      clearFinalCommitTimer();
       recognitionRef.current?.abort();
     };
-  }, [clearRestartTimer]);
+  }, [clearFinalCommitTimer, clearRestartTimer]);
 
   return {
     supported,
@@ -208,5 +252,6 @@ export function useBrowserSpeechRecognition({
     start,
     stop,
     resetInterim,
+    flushFinalTranscript,
   };
 }
